@@ -1,8 +1,9 @@
 import AccuChekKit
-import CGMBLEKit
 import Combine
 import EversenseKit
 import Foundation
+import G6SensorCore
+import G6SensorKit
 import G7SensorKit
 import LibreLoop
 import LibreTransmitter
@@ -31,7 +32,6 @@ final class PluginSource: GlucoseSource {
         self.glucoseManager = glucoseManager
 
         cgmManager = glucoseManager.cgmManager
-        cgmManager?.delegateQueue = processQueue
         cgmManager?.cgmManagerDelegate = self
         // didSet doesn't fire from the defining class's own init.
         publishCGMStatus()
@@ -190,15 +190,15 @@ extension PluginSource: CGMManagerDelegate {
                     info(.cgm, "Sensor started")
                     self.glucoseManager?.removeCalibrations()
                     self.glucoseManager?.startCGMSensorSession(startedAt: event.date)
+                    // A new sensor resets the UKF's learned noise, as AAPS does on a sensor change
+                    BaseFetchGlucoseManager.notifySensorChange()
                 }
             }
         }
     }
 
-    func startDateToFilterNewData(for _: CGMManager) -> Date? {
-        dispatchPrecondition(condition: .onQueue(processQueue))
-
-        return glucoseStorage.lastGlucoseDate()
+    func startDateToFilterNewData(for _: CGMManager) async -> Date? {
+        await processQueue.perform { self.glucoseStorage.lastGlucoseDate() }
     }
 
     func cgmManagerDidUpdateState(_ cgmManager: CGMManager) {
@@ -247,8 +247,10 @@ extension PluginSource: CGMManagerDelegate {
     private func currentSensorObservation() -> CGMSensorObservation {
         if let cgmTransmitterManager = cgmManager as? G7CGMManager {
             return cgmTransmitterManager.latestReading?.algorithmState.observation ?? .unavailable
-        } else if let cgmTransmitterManager = cgmManager as? G6CGMManager {
-            return cgmTransmitterManager.latestReading?.state.observation ?? .unavailable
+        } else if let cgmTransmitterManager = cgmManager as? G6SensorKit.G6CGMManager {
+            return cgmTransmitterManager.state.algorithmStateRawValue.map {
+                CalibrationState(rawValue: $0).observation
+            } ?? .unavailable
         }
         return .unavailable
     }
@@ -271,16 +273,10 @@ extension PluginSource: CGMManagerDelegate {
                 sensorActivatedAt = sensorInfo.activatedAt
                 sensorStartDate = sensorInfo.activatedAt
                 sensorTransmitterID = sensorInfo.sensorSerial
-            } else if let cgmTransmitterManager = cgmManager as? G5CGMManager {
-                let latestReading = cgmTransmitterManager.latestReading
-                sensorActivatedAt = latestReading?.activationDate
-                sensorStartDate = latestReading?.sessionStartDate
-                sensorTransmitterID = latestReading?.transmitterID
-            } else if let cgmTransmitterManager = cgmManager as? G6CGMManager {
-                let latestReading = cgmTransmitterManager.latestReading
-                sensorActivatedAt = latestReading?.activationDate
-                sensorStartDate = latestReading?.sessionStartDate
-                sensorTransmitterID = latestReading?.transmitterID
+            } else if let cgmTransmitterManager = cgmManager as? G6SensorKit.G6CGMManager {
+                sensorActivatedAt = cgmTransmitterManager.state.transmitterStartDate
+                sensorStartDate = cgmTransmitterManager.state.sensorStartDate
+                sensorTransmitterID = cgmTransmitterManager.state.transmitterID
             } else if let cgmTransmitterManager = cgmManager as? G7CGMManager {
                 sensorActivatedAt = cgmTransmitterManager.sensorActivatedAt
                 sensorStartDate = cgmTransmitterManager.sensorActivatedAt
